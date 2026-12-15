@@ -27,6 +27,10 @@ on:
         description: Number of parallel E2E browser shards (0 disables E2E)
         type: number
         default: 0
+      has_business_journeys:
+        description: Run unconditional critical business journeys on every non-doc change
+        type: boolean
+        default: false
       e2e_paths_regex:
         description: Extended regex of changed file paths that trigger E2E runs
         type: string
@@ -48,7 +52,7 @@ on:
         type: string
         default: package-lock.json
       ci_script:
-        description: Repo-local entrypoint script accepting quick, test, e2e, deploy
+        description: Repo-local entrypoint script accepting quick, test, journeys, e2e, deploy
         type: string
         default: scripts/ci.sh
       enforce_workflow_cap:
@@ -94,7 +98,7 @@ jobs:
           fi
           echo "Workflow cap verified (.github/workflows contains only allowed files)."
 
-      - name: Check skip conditions (doc-only or cached pass receipt)
+      - name: Check skip conditions (doc-only or verified complete pass receipt)
         id: skip
         shell: bash
         env:
@@ -109,10 +113,34 @@ jobs:
           TREE="$(git rev-parse 'HEAD^{tree}')"
           echo "tree=${TREE}" >> "$GITHUB_OUTPUT"
 
-          if [ -n "$(git ls-remote origin "refs/ci-pass/${TREE}")" ]; then
+          verify_pass_receipt() {
+            local tree="$1"
+            local remote_ref="refs/ci-pass/${tree}"
+            local local_ref="refs/ci-pass-verify/${tree}"
+
+            if [ -z "$(git ls-remote origin "${remote_ref}")" ]; then
+              return 1
+            fi
+            if ! git fetch --no-tags origin "${remote_ref}:${local_ref}" >/dev/null 2>&1; then
+              return 1
+            fi
+            if [ "$(git cat-file -t "${local_ref}" 2>/dev/null || true)" != "tag" ]; then
+              return 1
+            fi
+            if [ "$(git rev-parse "${local_ref}^{tree}" 2>/dev/null || true)" != "${tree}" ]; then
+              return 1
+            fi
+            local body rec_complete rec_tree
+            body="$(git cat-file -p "${local_ref}" | awk 'found{print} /^$/{found=1}')"
+            rec_complete="$(printf '%s\n' "$body" | awk -F= '$1=="complete"{print $2; exit}')"
+            rec_tree="$(printf '%s\n' "$body" | awk -F= '$1=="tree"{print $2; exit}')"
+            [ "$rec_complete" = "true" ] && [ "$rec_tree" = "$tree" ]
+          }
+
+          if verify_pass_receipt "$TREE"; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "reason=already_passed" >> "$GITHUB_OUTPUT"
-            echo "Tree ${TREE} already passed CI (refs/ci-pass/${TREE}); skipping quick checks."
+            echo "Tree ${TREE} has verified complete pass receipt (refs/ci-pass/${TREE}); skipping quick checks."
             exit 0
           fi
 
@@ -265,8 +293,25 @@ jobs:
           echo "tree=${TREE}" >> "$GITHUB_OUTPUT"
 
           already_passed="false"
-          if [ -n "$(git ls-remote origin "refs/ci-pass/${TREE}")" ]; then
-            already_passed="true"
+          remote_ref="refs/ci-pass/${TREE}"
+          local_ref="refs/ci-pass-verify/${TREE}"
+          if [ -n "$(git ls-remote origin "${remote_ref}")" ]; then
+            if git fetch --no-tags origin "${remote_ref}:${local_ref}" >/dev/null 2>&1; then
+              obj_type="$(git cat-file -t "${local_ref}" 2>/dev/null || true)"
+              tagged_tree="$(git rev-parse "${local_ref}^{tree}" 2>/dev/null || true)"
+              if [ "$obj_type" = "tag" ] && [ "$tagged_tree" = "$TREE" ]; then
+                body="$(git cat-file -p "${local_ref}" | awk 'found{print} /^$/{found=1}')"
+                rec_complete="$(printf '%s\n' "$body" | awk -F= '$1=="complete"{print $2; exit}')"
+                rec_tree="$(printf '%s\n' "$body" | awk -F= '$1=="tree"{print $2; exit}')"
+                if [ "$rec_complete" = "true" ] && [ "$rec_tree" = "$TREE" ]; then
+                  already_passed="true"
+                else
+                  echo "Receipt ${remote_ref} is not verified complete (complete=${rec_complete:-missing}, tree=${rec_tree:-missing}); running full CI."
+                fi
+              else
+                echo "Receipt ${remote_ref} is not a valid annotated tag for tree ${TREE} (type=${obj_type:-unknown}, tagged_tree=${tagged_tree:-missing}); running full CI."
+              fi
+            fi
           fi
 
           changed=""
@@ -303,20 +348,29 @@ jobs:
             skip_tests="true"
           fi
 
+          e2e_shards_int="${E2E_SHARDS%.*}"
+          if ! [[ "$e2e_shards_int" =~ ^[0-9]+$ ]]; then
+            e2e_shards_int=0
+          fi
+
           run_e2e="false"
-          if [ "$RUN_E2E_FORCE" = "true" ]; then
-            run_e2e="true"
-          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
-            run_e2e="true"
-          elif [ "$HAS_E2E_LABEL" = "true" ]; then
-            run_e2e="true"
-          elif [ -n "$changed" ] && [ -n "$E2E_PATHS_REGEX" ]; then
-            if printf '%s\n' "$changed" | grep -Eq -- "$E2E_PATHS_REGEX"; then
+          if [ "$e2e_shards_int" -gt 0 ]; then
+            if [ "$RUN_E2E_FORCE" = "true" ]; then
               run_e2e="true"
-            fi
-          elif [ "$EVENT_NAME" = "push" ] && [ -z "$changed" ] && [ -n "$E2E_PATHS_REGEX" ]; then
-            if git ls-files | grep -Eq -- "$E2E_PATHS_REGEX"; then
+            elif [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               run_e2e="true"
+            elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+              run_e2e="true"
+            elif [ "$HAS_E2E_LABEL" = "true" ]; then
+              run_e2e="true"
+            elif [ -n "$changed" ] && [ -n "$E2E_PATHS_REGEX" ]; then
+              if printf '%s\n' "$changed" | grep -Eq -- "$E2E_PATHS_REGEX"; then
+                run_e2e="true"
+              fi
+            elif [ "$EVENT_NAME" = "push" ] && [ -z "$changed" ] && [ -n "$E2E_PATHS_REGEX" ]; then
+              if git ls-files | grep -Eq -- "$E2E_PATHS_REGEX"; then
+                run_e2e="true"
+              fi
             fi
           fi
 
@@ -340,7 +394,7 @@ jobs:
           }
 
           test_matrix="$(build_matrix "${SHARDS%.*}")"
-          e2e_matrix="$(build_matrix "${E2E_SHARDS%.*}")"
+          e2e_matrix="$(build_matrix "${e2e_shards_int}")"
 
           {
             echo "already_passed=${already_passed}"
@@ -560,6 +614,122 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  journeys:
+    name: Business Journeys
+    needs: [plan]
+    if: inputs.has_business_journeys && needs.plan.outputs.skip_tests != 'true'
+    runs-on: ${{ inputs.runner }}
+    services:
+      postgres:
+        image: ${{ inputs.postgres_image }}
+        env:
+          POSTGRES_USER: ${{ inputs.postgres_user }}
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U ${{ inputs.postgres_user }} -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "55432"
+      PGUSER: ${{ inputs.postgres_user }}
+      PGDATABASE: postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        if: inputs.python_version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restore Python virtualenv cache
+        if: inputs.python_version != ''
+        uses: actions/cache@v4
+        with:
+          path: .ci-venv
+          key: ci-venv-${{ runner.os }}-${{ inputs.python_version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/poetry.lock', '**/uv.lock') }}
+          restore-keys: |
+            ci-venv-${{ runner.os }}-${{ inputs.python_version }}-
+
+      - name: Detect pnpm version
+        id: pnpm-ver
+        if: inputs.use_pnpm
+        shell: bash
+        run: |
+          if [ -f package.json ] && grep -q '"packageManager"' package.json; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=9" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        if: inputs.use_pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.pnpm-ver.outputs.version }}
+
+      - name: Setup Node.js
+        if: inputs.node_version != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        shell: bash
+        run: |
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache npm store
+        if: '!inputs.use_pnpm && inputs.node_version != '''''
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json', '**/pnpm-lock.yaml', '**/requirements*.txt', '**/pyproject.toml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
+      - name: Run business journeys
+        shell: bash
+        env:
+          CI_SCRIPT: ${{ inputs.ci_script }}
+        run: |
+          set -euo pipefail
+          bash "${CI_SCRIPT}" journeys
+
+      - name: Upload business journey timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timings-journeys
+          path: /tmp/ci_timings_journeys.json
+          if-no-files-found: ignore
+          retention-days: 7
+
   e2e:
     name: E2E (${{ matrix.shard }}/${{ inputs.e2e_shards }})
     needs: [plan]
@@ -683,11 +853,11 @@ jobs:
 
   gate:
     name: CI Gate
-    needs: [quick, plan, test-pg, test-plain, e2e]
+    needs: [quick, plan, test-pg, test-plain, journeys, e2e]
     if: always() && !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ inputs.runner }}
     steps:
-      - name: Verify required job outcomes
+      - name: Verify required job outcomes and completeness
         id: verify
         shell: bash
         env:
@@ -695,10 +865,12 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           TEST_PG_RESULT: ${{ needs.test-pg.result }}
           TEST_PLAIN_RESULT: ${{ needs.test-plain.result }}
+          JOURNEYS_RESULT: ${{ needs.journeys.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
           NEEDS_POSTGRES: ${{ inputs.needs_postgres }}
           SHARDS: ${{ inputs.shards }}
           E2E_SHARDS: ${{ inputs.e2e_shards }}
+          HAS_BUSINESS_JOURNEYS: ${{ inputs.has_business_journeys }}
           RUN_E2E_FORCE: ${{ inputs.run_e2e_force }}
           TREE: ${{ needs.plan.outputs.tree }}
           ALREADY_PASSED: ${{ needs.plan.outputs.already_passed }}
@@ -726,6 +898,8 @@ jobs:
 
           shards_int="${SHARDS%.*}"
           e2e_shards_int="${E2E_SHARDS%.*}"
+          if ! [[ "$shards_int" =~ ^[0-9]+$ ]]; then shards_int=0; fi
+          if ! [[ "$e2e_shards_int" =~ ^[0-9]+$ ]]; then e2e_shards_int=0; fi
 
           if [ "$NEEDS_POSTGRES" = "true" ] && [ "$shards_int" -gt 0 ] && [ "$SKIP_TESTS" != "true" ]; then
             if [ "$TEST_PG_RESULT" != "success" ]; then
@@ -743,6 +917,14 @@ jobs:
             fail "test-plain job returned unexpected result (${TEST_PLAIN_RESULT})"
           fi
 
+          if [ "$HAS_BUSINESS_JOURNEYS" = "true" ] && [ "$SKIP_TESTS" != "true" ]; then
+            if [ "$JOURNEYS_RESULT" != "success" ]; then
+              fail "journeys job did not succeed (result=${JOURNEYS_RESULT})"
+            fi
+          elif [ "$JOURNEYS_RESULT" != "skipped" ] && [ "$JOURNEYS_RESULT" != "success" ]; then
+            fail "journeys job returned unexpected result (${JOURNEYS_RESULT})"
+          fi
+
           expect_e2e="false"
           if [ "$RUN_E2E" = "true" ] && [ "$e2e_shards_int" -gt 0 ] && { [ "$SKIP_TESTS" != "true" ] || [ "$RUN_E2E_FORCE" = "true" ]; }; then
             expect_e2e="true"
@@ -756,18 +938,63 @@ jobs:
             fail "e2e job returned unexpected result (${E2E_RESULT})"
           fi
 
+          # Determine strict release-receipt completeness (NEVER true for partial/skipped runs)
+          complete="true"
+          active_tests_result="skipped"
+          if [ "$NEEDS_POSTGRES" = "true" ]; then
+            active_tests_result="$TEST_PG_RESULT"
+          else
+            active_tests_result="$TEST_PLAIN_RESULT"
+          fi
+
+          if [ "$DOCS_ONLY" = "true" ] || [ "$ALREADY_PASSED" = "true" ] || [ -z "$TREE" ]; then
+            complete="false"
+          fi
+          if [ "$QUICK_RESULT" != "success" ]; then
+            complete="false"
+          fi
+          if [ "$shards_int" -le 0 ] || [ "$active_tests_result" != "success" ]; then
+            complete="false"
+          fi
+
+          journeys_status="not_configured"
+          if [ "$HAS_BUSINESS_JOURNEYS" = "true" ]; then
+            if [ "$JOURNEYS_RESULT" = "success" ]; then
+              journeys_status="success"
+            else
+              journeys_status="$JOURNEYS_RESULT"
+              complete="false"
+            fi
+          fi
+
+          e2e_status="not_configured"
+          if [ "$e2e_shards_int" -gt 0 ]; then
+            if [ "$E2E_RESULT" = "success" ]; then
+              e2e_status="success"
+            else
+              e2e_status="$E2E_RESULT"
+              complete="false"
+            fi
+          fi
+
           is_fork="false"
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_REPO" ] && [ "$PR_HEAD_REPO" != "$CURRENT_REPO" ]; then
             is_fork="true"
           fi
 
           write_receipt="false"
-          if [ "$DOCS_ONLY" != "true" ] && [ "$ALREADY_PASSED" != "true" ] && [ "$is_fork" != "true" ] && [ -n "$TREE" ]; then
+          if [ "$complete" = "true" ] && [ "$is_fork" != "true" ]; then
             write_receipt="true"
           fi
 
-          echo "write_receipt=${write_receipt}" >> "$GITHUB_OUTPUT"
-          echo "CI_PASS_RECEIPT sha=${GITHUB_SHA} tree=${TREE} run_id=${GITHUB_RUN_ID} cached=${ALREADY_PASSED}"
+          {
+            echo "complete=${complete}"
+            echo "write_receipt=${write_receipt}"
+            echo "journeys_status=${journeys_status}"
+            echo "e2e_status=${e2e_status}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "CI_PASS_RECEIPT sha=${GITHUB_SHA} tree=${TREE} run_id=${GITHUB_RUN_ID} cached=${ALREADY_PASSED} complete=${complete} journeys=${journeys_status} e2e=${e2e_status}"
 
           {
             echo "### CI Gate Passed"
@@ -775,26 +1002,64 @@ jobs:
             echo "- **SHA**: \`${GITHUB_SHA}\`"
             echo "- **Tree**: \`${TREE}\`"
             echo "- **Run ID**: \`${GITHUB_RUN_ID}\`"
+            echo "- **Complete**: \`${complete}\`"
             echo "- **Cached**: \`${ALREADY_PASSED}\`"
             echo "- **Docs Only**: \`${DOCS_ONLY}\`"
+            echo "- **Journeys**: \`${journeys_status}\`"
+            echo "- **E2E**: \`${e2e_status}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout for pass receipt
+      - name: Checkout for annotated pass receipt
         if: steps.verify.outputs.write_receipt == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
           persist-credentials: true
 
-      - name: Record git pass receipt
+      - name: Publish annotated git pass receipt
         if: steps.verify.outputs.write_receipt == 'true'
         shell: bash
         env:
           TREE: ${{ needs.plan.outputs.tree }}
+          EVENT_NAME: ${{ github.event_name }}
+          JOURNEYS_STATUS: ${{ steps.verify.outputs.journeys_status }}
+          E2E_STATUS: ${{ steps.verify.outputs.e2e_status }}
         run: |
           set -euo pipefail
-          if git push origin "HEAD:refs/ci-pass/${TREE}" 2>&1; then
-            echo "Recorded pass receipt: refs/ci-pass/${TREE} -> ${GITHUB_SHA}"
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          HEAD_TREE="$(git rev-parse 'HEAD^{tree}')"
+          if [ "$HEAD_TREE" != "$TREE" ]; then
+            echo "::error::Tree mismatch before writing receipt: checked-out HEAD^{tree}=${HEAD_TREE} != plan tree=${TREE}"
+            exit 1
+          fi
+
+          TAG_TS="$(date -u +%s)"
+          TAG_OBJ="$(git mktag <<EOF
+          object ${HEAD_SHA}
+          type commit
+          tag ci-pass/${TREE}
+          tagger ci-engine <ci-engine@users.noreply.github.com> ${TAG_TS} +0000
+
+          complete=true
+          tree=${TREE}
+          sha=${GITHUB_SHA}
+          run_id=${GITHUB_RUN_ID}
+          event=${EVENT_NAME}
+          quick=success
+          tests=success
+          journeys=${JOURNEYS_STATUS}
+          e2e=${E2E_STATUS}
+          EOF
+          )"
+
+          if git push origin "${TAG_OBJ}:refs/ci-pass/${TREE}" 2>&1; then
+            echo "Published annotated pass receipt: refs/ci-pass/${TREE} -> tag ${TAG_OBJ} (commit ${HEAD_SHA})"
           else
-            echo "::notice::Could not write refs/ci-pass/${TREE} (token may be read-only). Continuing cleanly."
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "::error::Failed to publish mandatory release pass receipt refs/ci-pass/${TREE} on push event (ensure caller grants permissions: contents: write)."
+              exit 1
+            else
+              echo "::notice::Could not publish refs/ci-pass/${TREE} on ${EVENT_NAME} (token may be read-only). Continuing cleanly."
+            fi
           fi

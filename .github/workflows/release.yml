@@ -24,6 +24,9 @@ jobs:
   release:
     name: Release verified revision
     runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Validate input SHA format
         shell: bash
@@ -42,37 +45,117 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify main ancestry and CI pass receipt
+      - name: Verify main ancestry, annotated CI receipt, and GitHub Actions run
         id: verify
         shell: bash
         env:
           TARGET_REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
 
           git fetch origin main --no-tags
 
           if ! git cat-file -e "${TARGET_REF}^{commit}" 2>/dev/null; then
-            echo "::error::Commit ${TARGET_REF} was not found in repository history."
-            exit 1
+            fail "Commit ${TARGET_REF} was not found in repository history."
           fi
 
           if ! git merge-base --is-ancestor "${TARGET_REF}" origin/main; then
-            echo "::error::Refusing release: commit ${TARGET_REF} is NOT an ancestor of origin/main."
-            exit 1
+            fail "Refusing release: commit ${TARGET_REF} is NOT an ancestor of origin/main."
           fi
 
           TREE="$(git rev-parse "${TARGET_REF}^{tree}")"
-          PASS_LINE="$(git ls-remote origin "refs/ci-pass/${TREE}")"
-          if [ -z "$PASS_LINE" ]; then
-            echo "::error::Refusing release: no verified CI pass receipt found at origin refs/ci-pass/${TREE} for commit ${TARGET_REF}."
-            exit 1
+          REMOTE_REF="refs/ci-pass/${TREE}"
+          LOCAL_REF="refs/ci-pass-verify/${TREE}"
+
+          if [ -z "$(git ls-remote origin "${REMOTE_REF}")" ]; then
+            fail "Refusing release: no CI pass receipt found at origin ${REMOTE_REF} for commit ${TARGET_REF}."
           fi
 
-          PASS_SHA="$(printf '%s\n' "$PASS_LINE" | awk '{print $1}' | head -n1)"
-          echo "tree=${TREE}" >> "$GITHUB_OUTPUT"
-          echo "pass_sha=${PASS_SHA}" >> "$GITHUB_OUTPUT"
-          echo "Verified release target: ref=${TARGET_REF} tree=${TREE} pass_ref_sha=${PASS_SHA}"
+          if ! git fetch --no-tags origin "${REMOTE_REF}:${LOCAL_REF}"; then
+            fail "Refusing release: failed to fetch CI pass receipt ${REMOTE_REF} from origin."
+          fi
+
+          OBJ_TYPE="$(git cat-file -t "${LOCAL_REF}" 2>/dev/null || true)"
+          if [ "$OBJ_TYPE" != "tag" ]; then
+            fail "Refusing release: ${REMOTE_REF} must be an annotated tag receipt (got git object type '${OBJ_TYPE}')."
+          fi
+
+          TAGGED_TREE="$(git rev-parse "${LOCAL_REF}^{tree}" 2>/dev/null || true)"
+          if [ "$TAGGED_TREE" != "$TREE" ]; then
+            fail "Refusing release: receipt ${REMOTE_REF} points to tree ${TAGGED_TREE}, expected ${TREE}."
+          fi
+
+          BODY="$(git cat-file -p "${LOCAL_REF}" | awk 'found{print} /^$/{found=1}')"
+
+          read_field() {
+            local key="$1"
+            printf '%s\n' "$BODY" | awk -F= -v k="$key" '$1==k{print $2; exit}'
+          }
+
+          REC_COMPLETE="$(read_field complete)"
+          REC_TREE="$(read_field tree)"
+          REC_SHA="$(read_field sha)"
+          REC_RUN_ID="$(read_field run_id)"
+          REC_EVENT="$(read_field event)"
+          REC_QUICK="$(read_field quick)"
+          REC_TESTS="$(read_field tests)"
+          REC_JOURNEYS="$(read_field journeys)"
+          REC_E2E="$(read_field e2e)"
+
+          if [ "$REC_COMPLETE" != "true" ]; then
+            fail "Refusing release: receipt ${REMOTE_REF} is not marked complete=true (got '${REC_COMPLETE:-missing}')."
+          fi
+
+          if [ "$REC_TREE" != "$TREE" ]; then
+            fail "Refusing release: receipt tree field '${REC_TREE:-missing}' does not match commit tree '${TREE}'."
+          fi
+
+          if [ "$REC_QUICK" != "success" ] || [ "$REC_TESTS" != "success" ]; then
+            fail "Refusing release: receipt does not prove passing quick/tests (quick=${REC_QUICK:-missing}, tests=${REC_TESTS:-missing})."
+          fi
+
+          if [ "$REC_JOURNEYS" != "success" ] && [ "$REC_JOURNEYS" != "not_configured" ]; then
+            fail "Refusing release: receipt journeys field is invalid ('${REC_JOURNEYS:-missing}')."
+          fi
+
+          if [ "$REC_E2E" != "success" ] && [ "$REC_E2E" != "not_configured" ]; then
+            fail "Refusing release: receipt e2e field is invalid ('${REC_E2E:-missing}')."
+          fi
+
+          if ! [[ "$REC_RUN_ID" =~ ^[0-9]+$ ]]; then
+            fail "Refusing release: receipt run_id '${REC_RUN_ID:-missing}' is missing or non-numeric."
+          fi
+
+          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REC_RUN_ID}")" || \
+            fail "Refusing release: failed to query GitHub Actions run ${REC_RUN_ID} via gh api (ensure caller grants permissions: actions: read)."
+
+          RUN_STATUS="$(printf '%s\n' "$RUN_JSON" | jq -r '.status // empty')"
+          RUN_CONCLUSION="$(printf '%s\n' "$RUN_JSON" | jq -r '.conclusion // empty')"
+          RUN_HTML_URL="$(printf '%s\n' "$RUN_JSON" | jq -r '.html_url // empty')"
+
+          if [ "$RUN_STATUS" != "completed" ] || [ "$RUN_CONCLUSION" != "success" ]; then
+            fail "Refusing release: GitHub Actions run ${REC_RUN_ID} is not a completed successful run (status=${RUN_STATUS:-missing}, conclusion=${RUN_CONCLUSION:-missing})."
+          fi
+
+          TAG_OBJ_SHA="$(git rev-parse "${LOCAL_REF}")"
+          {
+            echo "tree=${TREE}"
+            echo "tag_sha=${TAG_OBJ_SHA}"
+            echo "receipt_sha=${REC_SHA}"
+            echo "run_id=${REC_RUN_ID}"
+            echo "run_url=${RUN_HTML_URL}"
+            echo "event=${REC_EVENT}"
+            echo "journeys=${REC_JOURNEYS}"
+            echo "e2e=${REC_E2E}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Verified complete release receipt: ref=${TARGET_REF} tree=${TREE} tag=${TAG_OBJ_SHA} run_id=${REC_RUN_ID} status=${RUN_STATUS} conclusion=${RUN_CONCLUSION} journeys=${REC_JOURNEYS} e2e=${REC_E2E}"
 
       - name: Checkout verified commit
         shell: bash
@@ -89,17 +172,23 @@ jobs:
         env:
           TARGET_REF: ${{ inputs.ref }}
           TREE: ${{ steps.verify.outputs.tree }}
-          PASS_SHA: ${{ steps.verify.outputs.pass_sha }}
+          TAG_SHA: ${{ steps.verify.outputs.tag_sha }}
+          RUN_ID: ${{ steps.verify.outputs.run_id }}
+          RUN_URL: ${{ steps.verify.outputs.run_url }}
+          JOURNEYS: ${{ steps.verify.outputs.journeys }}
+          E2E: ${{ steps.verify.outputs.e2e }}
           CI_SCRIPT: ${{ inputs.ci_script }}
         run: |
           set -euo pipefail
-          echo "RELEASE_DRY_RUN ref=${TARGET_REF} tree=${TREE} pass_sha=${PASS_SHA} script=${CI_SCRIPT}"
+          echo "RELEASE_DRY_RUN ref=${TARGET_REF} tree=${TREE} tag_sha=${TAG_SHA} run_id=${RUN_ID} journeys=${JOURNEYS} e2e=${E2E} script=${CI_SCRIPT}"
           {
             echo "### Release Dry Run Passed"
             echo ""
             echo "- **Ref**: \`${TARGET_REF}\`"
             echo "- **Tree**: \`${TREE}\`"
-            echo "- **CI Receipt Ref**: \`refs/ci-pass/${TREE}\` (\`${PASS_SHA}\`)"
+            echo "- **Receipt Tag**: \`refs/ci-pass/${TREE}\` (\`${TAG_SHA}\`)"
+            echo "- **Verified CI Run**: [#${RUN_ID}](${RUN_URL}) (\`completed / success\`)"
+            echo "- **Journeys**: \`${JOURNEYS}\` | **E2E**: \`${E2E}\`"
             echo "- **Deploy Command (skipped)**: \`bash ${CI_SCRIPT} deploy ${TARGET_REF}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -109,16 +198,22 @@ jobs:
         env:
           TARGET_REF: ${{ inputs.ref }}
           TREE: ${{ steps.verify.outputs.tree }}
-          PASS_SHA: ${{ steps.verify.outputs.pass_sha }}
+          TAG_SHA: ${{ steps.verify.outputs.tag_sha }}
+          RUN_ID: ${{ steps.verify.outputs.run_id }}
+          RUN_URL: ${{ steps.verify.outputs.run_url }}
+          JOURNEYS: ${{ steps.verify.outputs.journeys }}
+          E2E: ${{ steps.verify.outputs.e2e }}
           CI_SCRIPT: ${{ inputs.ci_script }}
         run: |
           set -euo pipefail
           bash "${CI_SCRIPT}" deploy "${TARGET_REF}"
-          echo "RELEASE_DEPLOYED ref=${TARGET_REF} tree=${TREE} pass_sha=${PASS_SHA}"
+          echo "RELEASE_DEPLOYED ref=${TARGET_REF} tree=${TREE} tag_sha=${TAG_SHA} run_id=${RUN_ID} journeys=${JOURNEYS} e2e=${E2E}"
           {
             echo "### Release Deployed"
             echo ""
             echo "- **Ref**: \`${TARGET_REF}\`"
             echo "- **Tree**: \`${TREE}\`"
-            echo "- **CI Receipt Ref**: \`refs/ci-pass/${TREE}\` (\`${PASS_SHA}\`)"
+            echo "- **Receipt Tag**: \`refs/ci-pass/${TREE}\` (\`${TAG_SHA}\`)"
+            echo "- **Verified CI Run**: [#${RUN_ID}](${RUN_URL}) (\`completed / success\`)"
+            echo "- **Journeys**: \`${JOURNEYS}\` | **E2E**: \`${E2E}\`"
           } >> "$GITHUB_STEP_SUMMARY"

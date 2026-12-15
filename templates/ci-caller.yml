@@ -30,6 +30,7 @@ jobs:
       postgres_user: postgres
       shards: 2
       e2e_shards: 0
+      has_business_journeys: false
       python_version: "3.12"
       node_version: "22"
       use_pnpm: false
