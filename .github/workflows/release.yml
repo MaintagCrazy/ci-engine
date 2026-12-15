@@ -1,0 +1,124 @@
+name: Reusable Release Engine
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact 40-character commit SHA to release
+        type: string
+        required: true
+      dry_run:
+        description: Verify commit & CI pass receipt without deploying
+        type: boolean
+        default: true
+      ci_script:
+        description: Repo-local entrypoint script accepting deploy <sha>
+        type: string
+        default: scripts/ci.sh
+      runner:
+        description: GitHub Actions runner label
+        type: string
+        default: ubuntu-24.04
+
+jobs:
+  release:
+    name: Release verified revision
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Validate input SHA format
+        shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TARGET_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid ref '${TARGET_REF}'. Must be an exact 40-character lowercase hexadecimal commit SHA."
+            exit 1
+          fi
+          echo "Validated SHA format: ${TARGET_REF}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify main ancestry and CI pass receipt
+        id: verify
+        shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin main --no-tags
+
+          if ! git cat-file -e "${TARGET_REF}^{commit}" 2>/dev/null; then
+            echo "::error::Commit ${TARGET_REF} was not found in repository history."
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "${TARGET_REF}" origin/main; then
+            echo "::error::Refusing release: commit ${TARGET_REF} is NOT an ancestor of origin/main."
+            exit 1
+          fi
+
+          TREE="$(git rev-parse "${TARGET_REF}^{tree}")"
+          PASS_LINE="$(git ls-remote origin "refs/ci-pass/${TREE}")"
+          if [ -z "$PASS_LINE" ]; then
+            echo "::error::Refusing release: no verified CI pass receipt found at origin refs/ci-pass/${TREE} for commit ${TARGET_REF}."
+            exit 1
+          fi
+
+          PASS_SHA="$(printf '%s\n' "$PASS_LINE" | awk '{print $1}' | head -n1)"
+          echo "tree=${TREE}" >> "$GITHUB_OUTPUT"
+          echo "pass_sha=${PASS_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Verified release target: ref=${TARGET_REF} tree=${TREE} pass_ref_sha=${PASS_SHA}"
+
+      - name: Checkout verified commit
+        shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "${TARGET_REF}"
+          echo "Checked out exact commit $(git rev-parse HEAD)"
+
+      - name: Dry-run report
+        if: inputs.dry_run
+        shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+          TREE: ${{ steps.verify.outputs.tree }}
+          PASS_SHA: ${{ steps.verify.outputs.pass_sha }}
+          CI_SCRIPT: ${{ inputs.ci_script }}
+        run: |
+          set -euo pipefail
+          echo "RELEASE_DRY_RUN ref=${TARGET_REF} tree=${TREE} pass_sha=${PASS_SHA} script=${CI_SCRIPT}"
+          {
+            echo "### Release Dry Run Passed"
+            echo ""
+            echo "- **Ref**: \`${TARGET_REF}\`"
+            echo "- **Tree**: \`${TREE}\`"
+            echo "- **CI Receipt Ref**: \`refs/ci-pass/${TREE}\` (\`${PASS_SHA}\`)"
+            echo "- **Deploy Command (skipped)**: \`bash ${CI_SCRIPT} deploy ${TARGET_REF}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run deploy
+        if: '!inputs.dry_run'
+        shell: bash
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+          TREE: ${{ steps.verify.outputs.tree }}
+          PASS_SHA: ${{ steps.verify.outputs.pass_sha }}
+          CI_SCRIPT: ${{ inputs.ci_script }}
+        run: |
+          set -euo pipefail
+          bash "${CI_SCRIPT}" deploy "${TARGET_REF}"
+          echo "RELEASE_DEPLOYED ref=${TARGET_REF} tree=${TREE} pass_sha=${PASS_SHA}"
+          {
+            echo "### Release Deployed"
+            echo ""
+            echo "- **Ref**: \`${TARGET_REF}\`"
+            echo "- **Tree**: \`${TREE}\`"
+            echo "- **CI Receipt Ref**: \`refs/ci-pass/${TREE}\` (\`${PASS_SHA}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"

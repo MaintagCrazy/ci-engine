@@ -1,0 +1,26 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Exact 40-character commit SHA on main to release
+        type: string
+        required: true
+      dry_run:
+        description: Verify ancestry and CI pass receipt without deploying
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: MaintagCrazy/ci-engine/.github/workflows/release.yml@v1
+    with:
+      ref: ${{ inputs.ref }}
+      dry_run: ${{ inputs.dry_run }}
+      ci_script: scripts/ci.sh
+      runner: ubuntu-24.04
+    secrets: inherit

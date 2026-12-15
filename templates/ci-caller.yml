@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      run_e2e_force:
+        description: Force E2E browser shards to run
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: write
+
+jobs:
+  ci:
+    uses: MaintagCrazy/ci-engine/.github/workflows/ci.yml@v1
+    with:
+      runner: ubuntu-24.04
+      needs_postgres: false
+      postgres_image: pgvector/pgvector:pg17
+      postgres_user: postgres
+      shards: 2
+      e2e_shards: 0
+      python_version: "3.12"
+      node_version: "22"
+      use_pnpm: false
+      node_cache_path: package-lock.json
+      ci_script: scripts/ci.sh
+      enforce_workflow_cap: true
+      run_e2e_force: ${{ inputs.run_e2e_force || false }}
+    secrets: inherit

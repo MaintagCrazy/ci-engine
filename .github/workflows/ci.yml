@@ -1,0 +1,800 @@
+name: Reusable CI Engine
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: GitHub Actions runner label
+        type: string
+        default: ubuntu-24.04
+      needs_postgres:
+        description: Whether test shards require a PostgreSQL service container
+        type: boolean
+        default: false
+      postgres_image:
+        description: Docker image for PostgreSQL service container
+        type: string
+        default: pgvector/pgvector:pg17
+      postgres_user:
+        description: PostgreSQL superuser name
+        type: string
+        default: postgres
+      shards:
+        description: Number of parallel test shards
+        type: number
+        default: 1
+      e2e_shards:
+        description: Number of parallel E2E browser shards (0 disables E2E)
+        type: number
+        default: 0
+      e2e_paths_regex:
+        description: Extended regex of changed file paths that trigger E2E runs
+        type: string
+        default: ^(frontend|frontend-source|web|apps/web|ui|tests/e2e)/
+      python_version:
+        description: Python version to install (empty skips Python setup)
+        type: string
+        default: ""
+      node_version:
+        description: Node.js version to install (empty skips Node.js setup)
+        type: string
+        default: ""
+      use_pnpm:
+        description: Whether to set up pnpm and cache the pnpm store
+        type: boolean
+        default: false
+      node_cache_path:
+        description: Lockfile path used to key Node/pnpm caches
+        type: string
+        default: package-lock.json
+      ci_script:
+        description: Repo-local entrypoint script accepting quick, test, e2e, deploy
+        type: string
+        default: scripts/ci.sh
+      enforce_workflow_cap:
+        description: Fail if .github/workflows contains files other than ci.yml and release.yml
+        type: boolean
+        default: true
+      run_e2e_force:
+        description: Force E2E shards to run regardless of changed paths or cached pass receipt
+        type: boolean
+        default: false
+
+jobs:
+  quick:
+    name: Quick checks
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce workflow cap
+        if: inputs.enforce_workflow_cap
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d .github/workflows ]; then
+            extra=()
+            while IFS= read -r -d '' file; do
+              base="$(basename "$file")"
+              if [ "$base" != "ci.yml" ] && [ "$base" != "release.yml" ]; then
+                extra+=("$file")
+              fi
+            done < <(find .github/workflows -maxdepth 2 -mindepth 1 -print0)
+
+            if [ "${#extra[@]}" -gt 0 ]; then
+              echo "::error::Workflow cap violation: .github/workflows may only contain ci.yml and optionally release.yml."
+              printf 'Disallowed workflow file(s):\n'
+              printf '  - %s\n' "${extra[@]}"
+              exit 1
+            fi
+          fi
+          echo "Workflow cap verified (.github/workflows contains only allowed files)."
+
+      - name: Check skip conditions (doc-only or cached pass receipt)
+        id: skip
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GITHUB_REF_NAME: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          TREE="$(git rev-parse 'HEAD^{tree}')"
+          echo "tree=${TREE}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$(git ls-remote origin "refs/ci-pass/${TREE}")" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "reason=already_passed" >> "$GITHUB_OUTPUT"
+            echo "Tree ${TREE} already passed CI (refs/ci-pass/${TREE}); skipping quick checks."
+            exit 0
+          fi
+
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+            base_commit=""
+            if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              base_commit="$PR_BASE_SHA"
+            elif [ -n "$BASE_REF" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              base_commit="$(git merge-base "origin/${BASE_REF}" HEAD)"
+            fi
+            if [ -n "$base_commit" ]; then
+              changed="$(git diff --name-only "${base_commit}...HEAD")"
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [[ "$GITHUB_REF_NAME" != refs/tags/* ]] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${PUSH_BEFORE}..HEAD")"
+            fi
+          fi
+
+          docs_only="false"
+          if [ -n "$changed" ]; then
+            docs_only="true"
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              if [[ "$path" != *.md ]] && [[ "$path" != docs/* ]]; then
+                docs_only="false"
+                break
+              fi
+            done <<< "$changed"
+          fi
+
+          if [ "$docs_only" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "reason=docs_only" >> "$GITHUB_OUTPUT"
+            echo "Doc-only change detected (*.md / docs/**); skipping quick checks."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "reason=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Python
+        if: steps.skip.outputs.skip != 'true' && inputs.python_version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restore Python virtualenv cache
+        if: steps.skip.outputs.skip != 'true' && inputs.python_version != ''
+        uses: actions/cache@v4
+        with:
+          path: .ci-venv
+          key: ci-venv-${{ runner.os }}-${{ inputs.python_version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/poetry.lock', '**/uv.lock') }}
+          restore-keys: |
+            ci-venv-${{ runner.os }}-${{ inputs.python_version }}-
+
+      - name: Detect pnpm version
+        id: pnpm-ver
+        if: steps.skip.outputs.skip != 'true' && inputs.use_pnpm
+        shell: bash
+        run: |
+          if [ -f package.json ] && grep -q '"packageManager"' package.json; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=9" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        if: steps.skip.outputs.skip != 'true' && inputs.use_pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.pnpm-ver.outputs.version }}
+
+      - name: Setup Node.js
+        if: steps.skip.outputs.skip != 'true' && inputs.node_version != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        if: steps.skip.outputs.skip != 'true' && inputs.use_pnpm && inputs.node_version != ''
+        shell: bash
+        run: |
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: steps.skip.outputs.skip != 'true' && inputs.use_pnpm && inputs.node_version != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache npm store
+        if: steps.skip.outputs.skip != 'true' && !inputs.use_pnpm && inputs.node_version != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Run quick checks
+        if: steps.skip.outputs.skip != 'true'
+        shell: bash
+        env:
+          CI_SCRIPT: ${{ inputs.ci_script }}
+        run: |
+          set -euo pipefail
+          bash "${CI_SCRIPT}" quick
+
+  plan:
+    name: Plan matrix & receipts
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      tree: ${{ steps.compute.outputs.tree }}
+      already_passed: ${{ steps.compute.outputs.already_passed }}
+      docs_only: ${{ steps.compute.outputs.docs_only }}
+      skip_tests: ${{ steps.compute.outputs.skip_tests }}
+      run_e2e: ${{ steps.compute.outputs.run_e2e }}
+      test_matrix: ${{ steps.compute.outputs.test_matrix }}
+      e2e_matrix: ${{ steps.compute.outputs.e2e_matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute plan outputs
+        id: compute
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          HAS_E2E_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-e2e') }}
+          E2E_PATHS_REGEX: ${{ inputs.e2e_paths_regex }}
+          RUN_E2E_FORCE: ${{ inputs.run_e2e_force }}
+          SHARDS: ${{ inputs.shards }}
+          E2E_SHARDS: ${{ inputs.e2e_shards }}
+        run: |
+          set -euo pipefail
+
+          TREE="$(git rev-parse 'HEAD^{tree}')"
+          echo "tree=${TREE}" >> "$GITHUB_OUTPUT"
+
+          already_passed="false"
+          if [ -n "$(git ls-remote origin "refs/ci-pass/${TREE}")" ]; then
+            already_passed="true"
+          fi
+
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+            base_commit=""
+            if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              base_commit="$PR_BASE_SHA"
+            elif [ -n "$BASE_REF" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              base_commit="$(git merge-base "origin/${BASE_REF}" HEAD)"
+            fi
+            if [ -n "$base_commit" ]; then
+              changed="$(git diff --name-only "${base_commit}...HEAD")"
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [[ "$GITHUB_REF_FULL" != refs/tags/* ]] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${PUSH_BEFORE}..HEAD")"
+            fi
+          fi
+
+          docs_only="false"
+          if [ -n "$changed" ]; then
+            docs_only="true"
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              if [[ "$path" != *.md ]] && [[ "$path" != docs/* ]]; then
+                docs_only="false"
+                break
+              fi
+            done <<< "$changed"
+          fi
+
+          skip_tests="false"
+          if [ "$already_passed" = "true" ] || [ "$docs_only" = "true" ]; then
+            skip_tests="true"
+          fi
+
+          run_e2e="false"
+          if [ "$RUN_E2E_FORCE" = "true" ]; then
+            run_e2e="true"
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+            run_e2e="true"
+          elif [ "$HAS_E2E_LABEL" = "true" ]; then
+            run_e2e="true"
+          elif [ -n "$changed" ] && [ -n "$E2E_PATHS_REGEX" ]; then
+            if printf '%s\n' "$changed" | grep -Eq -- "$E2E_PATHS_REGEX"; then
+              run_e2e="true"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ -z "$changed" ] && [ -n "$E2E_PATHS_REGEX" ]; then
+            if git ls-files | grep -Eq -- "$E2E_PATHS_REGEX"; then
+              run_e2e="true"
+            fi
+          fi
+
+          build_matrix() {
+            local count="$1"
+            if ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -lt 1 ]; then
+              printf '[0]'
+              return
+            fi
+            local out="["
+            local i=0
+            while [ "$i" -lt "$count" ]; do
+              if [ "$i" -gt 0 ]; then
+                out="${out},"
+              fi
+              out="${out}${i}"
+              i=$((i + 1))
+            done
+            out="${out}]"
+            printf '%s' "$out"
+          }
+
+          test_matrix="$(build_matrix "${SHARDS%.*}")"
+          e2e_matrix="$(build_matrix "${E2E_SHARDS%.*}")"
+
+          {
+            echo "already_passed=${already_passed}"
+            echo "docs_only=${docs_only}"
+            echo "skip_tests=${skip_tests}"
+            echo "run_e2e=${run_e2e}"
+            echo "test_matrix=${test_matrix}"
+            echo "e2e_matrix=${e2e_matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Plan summary: tree=${TREE} already_passed=${already_passed} docs_only=${docs_only} skip_tests=${skip_tests} run_e2e=${run_e2e} test_matrix=${test_matrix} e2e_matrix=${e2e_matrix}"
+
+  test-pg:
+    name: Test PG (${{ matrix.shard }}/${{ inputs.shards }})
+    needs: [plan]
+    if: inputs.needs_postgres && inputs.shards > 0 && needs.plan.outputs.skip_tests != 'true'
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.test_matrix) }}
+    services:
+      postgres:
+        image: ${{ inputs.postgres_image }}
+        env:
+          POSTGRES_USER: ${{ inputs.postgres_user }}
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U ${{ inputs.postgres_user }} -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "55432"
+      PGUSER: ${{ inputs.postgres_user }}
+      PGDATABASE: postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        if: inputs.python_version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restore Python virtualenv cache
+        if: inputs.python_version != ''
+        uses: actions/cache@v4
+        with:
+          path: .ci-venv
+          key: ci-venv-${{ runner.os }}-${{ inputs.python_version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/poetry.lock', '**/uv.lock') }}
+          restore-keys: |
+            ci-venv-${{ runner.os }}-${{ inputs.python_version }}-
+
+      - name: Detect pnpm version
+        id: pnpm-ver
+        if: inputs.use_pnpm
+        shell: bash
+        run: |
+          if [ -f package.json ] && grep -q '"packageManager"' package.json; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=9" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        if: inputs.use_pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.pnpm-ver.outputs.version }}
+
+      - name: Setup Node.js
+        if: inputs.node_version != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        shell: bash
+        run: |
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache npm store
+        if: '!inputs.use_pnpm && inputs.node_version != '''''
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Run test shard
+        shell: bash
+        env:
+          CI_SCRIPT: ${{ inputs.ci_script }}
+          SHARD_SPEC: ${{ matrix.shard }}/${{ inputs.shards }}
+        run: |
+          set -euo pipefail
+          bash "${CI_SCRIPT}" test "${SHARD_SPEC}"
+
+      - name: Upload shard timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timings-${{ matrix.shard }}
+          path: /tmp/ci_timings_*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  test-plain:
+    name: Test (${{ matrix.shard }}/${{ inputs.shards }})
+    needs: [plan]
+    if: '!inputs.needs_postgres && inputs.shards > 0 && needs.plan.outputs.skip_tests != ''true'''
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.test_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        if: inputs.python_version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restore Python virtualenv cache
+        if: inputs.python_version != ''
+        uses: actions/cache@v4
+        with:
+          path: .ci-venv
+          key: ci-venv-${{ runner.os }}-${{ inputs.python_version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/poetry.lock', '**/uv.lock') }}
+          restore-keys: |
+            ci-venv-${{ runner.os }}-${{ inputs.python_version }}-
+
+      - name: Detect pnpm version
+        id: pnpm-ver
+        if: inputs.use_pnpm
+        shell: bash
+        run: |
+          if [ -f package.json ] && grep -q '"packageManager"' package.json; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=9" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        if: inputs.use_pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.pnpm-ver.outputs.version }}
+
+      - name: Setup Node.js
+        if: inputs.node_version != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        shell: bash
+        run: |
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache npm store
+        if: '!inputs.use_pnpm && inputs.node_version != '''''
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Run test shard
+        shell: bash
+        env:
+          CI_SCRIPT: ${{ inputs.ci_script }}
+          SHARD_SPEC: ${{ matrix.shard }}/${{ inputs.shards }}
+        run: |
+          set -euo pipefail
+          bash "${CI_SCRIPT}" test "${SHARD_SPEC}"
+
+      - name: Upload shard timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-timings-${{ matrix.shard }}
+          path: /tmp/ci_timings_*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  e2e:
+    name: E2E (${{ matrix.shard }}/${{ inputs.e2e_shards }})
+    needs: [plan]
+    if: needs.plan.outputs.run_e2e == 'true' && inputs.e2e_shards > 0 && (needs.plan.outputs.skip_tests != 'true' || inputs.run_e2e_force)
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.e2e_matrix) }}
+    services:
+      postgres:
+        image: ${{ inputs.postgres_image }}
+        env:
+          POSTGRES_USER: ${{ inputs.postgres_user }}
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U ${{ inputs.postgres_user }} -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "55432"
+      PGUSER: ${{ inputs.postgres_user }}
+      PGDATABASE: postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        if: inputs.python_version != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Restore Python virtualenv cache
+        if: inputs.python_version != ''
+        uses: actions/cache@v4
+        with:
+          path: .ci-venv
+          key: ci-venv-${{ runner.os }}-${{ inputs.python_version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml', '**/poetry.lock', '**/uv.lock') }}
+          restore-keys: |
+            ci-venv-${{ runner.os }}-${{ inputs.python_version }}-
+
+      - name: Detect pnpm version
+        id: pnpm-ver
+        if: inputs.use_pnpm
+        shell: bash
+        run: |
+          if [ -f package.json ] && grep -q '"packageManager"' package.json; then
+            echo "version=" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=9" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        if: inputs.use_pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.pnpm-ver.outputs.version }}
+
+      - name: Setup Node.js
+        if: inputs.node_version != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        shell: bash
+        run: |
+          echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        if: inputs.use_pnpm && inputs.node_version != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache npm store
+        if: '!inputs.use_pnpm && inputs.node_version != '''''
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ inputs.node_version }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ inputs.node_version }}-
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles(inputs.node_cache_path, '**/package-lock.json', '**/pnpm-lock.yaml', '**/requirements*.txt', '**/pyproject.toml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
+      - name: Run E2E shard
+        shell: bash
+        env:
+          CI_SCRIPT: ${{ inputs.ci_script }}
+          SHARD_SPEC: ${{ matrix.shard }}/${{ inputs.e2e_shards }}
+        run: |
+          set -euo pipefail
+          bash "${CI_SCRIPT}" e2e "${SHARD_SPEC}"
+
+      - name: Upload E2E timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-e2e-timings-${{ matrix.shard }}
+          path: /tmp/ci_timings_*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gate:
+    name: CI Gate
+    needs: [quick, plan, test-pg, test-plain, e2e]
+    if: always() && !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Verify required job outcomes
+        id: verify
+        shell: bash
+        env:
+          QUICK_RESULT: ${{ needs.quick.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          TEST_PG_RESULT: ${{ needs.test-pg.result }}
+          TEST_PLAIN_RESULT: ${{ needs.test-plain.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          NEEDS_POSTGRES: ${{ inputs.needs_postgres }}
+          SHARDS: ${{ inputs.shards }}
+          E2E_SHARDS: ${{ inputs.e2e_shards }}
+          RUN_E2E_FORCE: ${{ inputs.run_e2e_force }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          ALREADY_PASSED: ${{ needs.plan.outputs.already_passed }}
+          DOCS_ONLY: ${{ needs.plan.outputs.docs_only }}
+          SKIP_TESTS: ${{ needs.plan.outputs.skip_tests }}
+          RUN_E2E: ${{ needs.plan.outputs.run_e2e }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [ "$PLAN_RESULT" != "success" ]; then
+            fail "plan job did not succeed (result=${PLAN_RESULT})"
+          fi
+
+          if [ "$QUICK_RESULT" != "success" ]; then
+            fail "quick job did not succeed (result=${QUICK_RESULT})"
+          fi
+
+          shards_int="${SHARDS%.*}"
+          e2e_shards_int="${E2E_SHARDS%.*}"
+
+          if [ "$NEEDS_POSTGRES" = "true" ] && [ "$shards_int" -gt 0 ] && [ "$SKIP_TESTS" != "true" ]; then
+            if [ "$TEST_PG_RESULT" != "success" ]; then
+              fail "test-pg job did not succeed (result=${TEST_PG_RESULT})"
+            fi
+          elif [ "$TEST_PG_RESULT" != "skipped" ] && [ "$TEST_PG_RESULT" != "success" ]; then
+            fail "test-pg job returned unexpected result (${TEST_PG_RESULT})"
+          fi
+
+          if [ "$NEEDS_POSTGRES" != "true" ] && [ "$shards_int" -gt 0 ] && [ "$SKIP_TESTS" != "true" ]; then
+            if [ "$TEST_PLAIN_RESULT" != "success" ]; then
+              fail "test-plain job did not succeed (result=${TEST_PLAIN_RESULT})"
+            fi
+          elif [ "$TEST_PLAIN_RESULT" != "skipped" ] && [ "$TEST_PLAIN_RESULT" != "success" ]; then
+            fail "test-plain job returned unexpected result (${TEST_PLAIN_RESULT})"
+          fi
+
+          expect_e2e="false"
+          if [ "$RUN_E2E" = "true" ] && [ "$e2e_shards_int" -gt 0 ] && { [ "$SKIP_TESTS" != "true" ] || [ "$RUN_E2E_FORCE" = "true" ]; }; then
+            expect_e2e="true"
+          fi
+
+          if [ "$expect_e2e" = "true" ]; then
+            if [ "$E2E_RESULT" != "success" ]; then
+              fail "e2e job did not succeed (result=${E2E_RESULT})"
+            fi
+          elif [ "$E2E_RESULT" != "skipped" ] && [ "$E2E_RESULT" != "success" ]; then
+            fail "e2e job returned unexpected result (${E2E_RESULT})"
+          fi
+
+          is_fork="false"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_REPO" ] && [ "$PR_HEAD_REPO" != "$CURRENT_REPO" ]; then
+            is_fork="true"
+          fi
+
+          write_receipt="false"
+          if [ "$DOCS_ONLY" != "true" ] && [ "$ALREADY_PASSED" != "true" ] && [ "$is_fork" != "true" ] && [ -n "$TREE" ]; then
+            write_receipt="true"
+          fi
+
+          echo "write_receipt=${write_receipt}" >> "$GITHUB_OUTPUT"
+          echo "CI_PASS_RECEIPT sha=${GITHUB_SHA} tree=${TREE} run_id=${GITHUB_RUN_ID} cached=${ALREADY_PASSED}"
+
+          {
+            echo "### CI Gate Passed"
+            echo ""
+            echo "- **SHA**: \`${GITHUB_SHA}\`"
+            echo "- **Tree**: \`${TREE}\`"
+            echo "- **Run ID**: \`${GITHUB_RUN_ID}\`"
+            echo "- **Cached**: \`${ALREADY_PASSED}\`"
+            echo "- **Docs Only**: \`${DOCS_ONLY}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout for pass receipt
+        if: steps.verify.outputs.write_receipt == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Record git pass receipt
+        if: steps.verify.outputs.write_receipt == 'true'
+        shell: bash
+        env:
+          TREE: ${{ needs.plan.outputs.tree }}
+        run: |
+          set -euo pipefail
+          if git push origin "HEAD:refs/ci-pass/${TREE}" 2>&1; then
+            echo "Recorded pass receipt: refs/ci-pass/${TREE} -> ${GITHUB_SHA}"
+          else
+            echo "::notice::Could not write refs/ci-pass/${TREE} (token may be read-only). Continuing cleanly."
+          fi
